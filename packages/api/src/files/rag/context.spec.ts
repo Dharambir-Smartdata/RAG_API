@@ -109,4 +109,97 @@ describe('legacy RAG context', () => {
       error: failure,
     });
   });
+
+  it('reranks retrieved chunks when rerank config is provided', async () => {
+    const httpClient = {
+      get: jest.fn(),
+      post: jest.fn((url: string) => {
+        if (url === 'http://rerank:80/rerank') {
+          return Promise.resolve({
+            data: [
+              { index: 1, score: 0.99 },
+              { index: 0, score: 0.1 },
+            ],
+          });
+        }
+        return Promise.resolve({
+          data: [
+            [{ page_content: 'First vector hit' }, 0.1],
+            [{ page_content: 'Second vector hit' }, 0.2],
+          ],
+        });
+      }),
+    };
+    const handlers = createRagContextHandlers({
+      req,
+      userMessageContent: 'deadline?',
+      ragApiUrl: 'http://rag',
+      rerank: {
+        url: 'http://rerank:80',
+        model: 'BAAI/bge-reranker-v2-m3',
+        topK: 10,
+        topN: 1,
+      },
+      httpClient,
+      generateShortLivedToken: () => 'signed-token',
+      isEnabled: (value) => value === 'true',
+      logAxiosError: jest.fn(),
+    });
+
+    await handlers?.processFile(files[0]);
+    const context = await handlers?.createContext();
+
+    expect(httpClient.post).toHaveBeenCalledWith(
+      'http://rag/query',
+      { file_id: 'file-0', query: 'deadline?', k: 10 },
+      expect.any(Object),
+    );
+    expect(context).toContain('Second vector hit');
+    expect(context).not.toContain('First vector hit');
+  });
+
+  it('returns no-match message rather than weak fallback when minScore rejects all chunks', async () => {
+    const httpClient = {
+      get: jest.fn(),
+      post: jest.fn((url: string) => {
+        if (url === 'http://rerank:80/rerank') {
+          return Promise.resolve({ data: [{ index: 0, score: 0.25 }] });
+        }
+        return Promise.resolve({
+          data: [[{ page_content: 'Weak unrelated match' }, 0.3]],
+        });
+      }),
+    };
+    const handlers = createRagContextHandlers({
+      req,
+      userMessageContent: 'contraindications for metformin',
+      ragApiUrl: 'http://rag',
+      rerank: {
+        url: 'http://rerank:80',
+        model: 'BAAI/bge-reranker-v2-m3',
+        minScore: 0.75,
+      },
+      filters: { language: 'en', section_type: 'contraindications', access_group: 'care-team' },
+      httpClient,
+      generateShortLivedToken: () => 'signed-token',
+      isEnabled: (value) => value === 'true',
+      logAxiosError: jest.fn(),
+    });
+
+    await handlers?.processFile(files[0]);
+    const context = await handlers?.createContext();
+
+    expect(httpClient.post).toHaveBeenCalledWith(
+      'http://rag/query',
+      {
+        file_id: 'file-0',
+        query: 'contraindications for metformin',
+        k: 15,
+        filters: { language: 'en', section_type: 'contraindications', access_group: 'care-team' },
+      },
+      expect.any(Object),
+    );
+    expect(context).toContain('No results met the clinical reranker confidence threshold');
+    expect(context).not.toContain('Weak unrelated match');
+  });
 });

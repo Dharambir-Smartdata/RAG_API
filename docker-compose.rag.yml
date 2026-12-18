@@ -1,0 +1,57 @@
+services:
+  api:
+    image: librechat-healthcare:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.multi
+      target: api-build
+    env_file:
+      - .env
+    depends_on:
+      - mongodb
+      - rag_api
+      - tei_rerank
+    volumes:
+      - type: bind
+        source: ./librechat.yaml
+        target: /app/librechat.yaml
+      - type: bind
+        source: ./.env
+        target: /app/api/.env
+  ollama:
+    container_name: ollama
+    image: ollama/ollama:latest
+    restart: always
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+  tei_rerank:
+    container_name: tei_rerank
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
+    restart: always
+    ports:
+      - "8081:8081"
+    volumes:
+      - ./tei-data:/data
+    command:
+      - --model-id
+      - BAAI/bge-reranker-v2-m3
+      - --port
+      - "8081"
+  rag_api:
+    image: librechat-healthcare-rag:latest
+    build:
+      context: ./rag-api
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - vectordb
+      - ollama
+    environment:
+      - EMBEDDINGS_PROVIDER=${EMBEDDINGS_PROVIDER:-ollama}
+      - EMBEDDINGS_MODEL=${EMBEDDINGS_MODEL:-qwen3-embedding:0.6b}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
+
+volumes:
+  ollama-data:

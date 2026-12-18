@@ -200,3 +200,9 @@ scripts/activity-labels/results/
 
 # Mutation testing sandboxes
 .stryker-tmp/
+# Healthcare RAG local data / caches
+tei-data/
+**/__pycache__/
+healthcare-docs/.ingested.json
+healthcare-docs/*.pdf
+icd_10_cm_*.pdf

@@ -186,3 +186,154 @@ describe('executeFileSearchQuery stored copies', () => {
     expect(new Set(contents).size).toBe(10);
   });
 });
+
+describe('executeFileSearchQuery reranking', () => {
+  it('requests expanded candidates, reranks via TEI, and falls back when reranking fails', async () => {
+    const post = jest.fn((url: string, body: { file_id?: string; k?: number }) => {
+      if (url === 'http://rerank:80/rerank') {
+        return Promise.resolve({
+          data: [
+            { index: 1, score: 0.95 },
+            { index: 0, score: 0.25 },
+          ],
+        });
+      }
+      return Promise.resolve({
+        data: [
+          hit('/uploads/contract.pdf', 0.1, 'Less relevant passage'),
+          hit('/uploads/contract.pdf', 0.3, 'Most relevant passage'),
+        ],
+      });
+    });
+
+    const [output, artifact] = await executeFileSearchQuery({
+      query: 'termination notice',
+      userId: 'user-1',
+      files: [{ file_id: 'file-a', filename: 'Contract.pdf' }],
+      fileCitations: false,
+      ragApiUrl: 'http://rag',
+      rerank: {
+        url: 'http://rerank:80',
+        model: 'BAAI/bge-reranker-v2-m3',
+        topK: 12,
+        topN: 2,
+      },
+      httpClient: { post } as never,
+      generateShortLivedToken: () => 'token',
+      logAxiosError: jest.fn(),
+      selectFileCitationSources,
+      logger: { debug: jest.fn() },
+    });
+
+    expect(post).toHaveBeenCalledWith(
+      'http://rag/query',
+      expect.objectContaining({ file_id: 'file-a', k: 12 }),
+      expect.any(Object),
+    );
+    expect(post).toHaveBeenCalledWith(
+      'http://rerank:80/rerank',
+      {
+        query: 'termination notice',
+        texts: ['Less relevant passage', 'Most relevant passage'],
+        truncate: true,
+      },
+      expect.any(Object),
+    );
+    expect(artifact?.[Tools.file_search].sources).toMatchObject([
+      { content: 'Most relevant passage', relevance: 0.95 },
+      { content: 'Less relevant passage', relevance: 0.25 },
+    ]);
+    expect(output.indexOf('Most relevant passage')).toBeLessThan(
+      output.indexOf('Less relevant passage'),
+    );
+  });
+
+  it('preserves vector-distance ordering when rerank endpoint errors', async () => {
+    const logAxiosError = jest.fn();
+    const post = jest.fn((url: string) => {
+      if (url === 'http://rerank:80/rerank') {
+        return Promise.reject(new Error('timeout'));
+      }
+      return Promise.resolve({
+        data: [
+          hit('/uploads/contract.pdf', 0.4, 'Further passage'),
+          hit('/uploads/contract.pdf', 0.1, 'Closer passage'),
+        ],
+      });
+    });
+
+    const [, artifact] = await executeFileSearchQuery({
+      query: 'termination notice',
+      userId: 'user-1',
+      files: [{ file_id: 'file-a', filename: 'Contract.pdf' }],
+      fileCitations: false,
+      ragApiUrl: 'http://rag',
+      rerank: { url: 'http://rerank:80', model: 'BAAI/bge-reranker-v2-m3' },
+      httpClient: { post } as never,
+      generateShortLivedToken: () => 'token',
+      logAxiosError,
+      selectFileCitationSources,
+      logger: { debug: jest.fn() },
+    });
+
+    expect(artifact?.[Tools.file_search].sources.map((source) => source.content)).toEqual([
+      'Closer passage',
+      'Further passage',
+    ]);
+    expect(logAxiosError).toHaveBeenCalled();
+  });
+
+  it('returns no answer when minScore threshold is not met and preserves clinical metadata', async () => {
+    const post = jest.fn((url: string) => {
+      if (url === 'http://rerank:80/rerank') {
+        return Promise.resolve({ data: [{ index: 0, score: 0.3 }] });
+      }
+      return Promise.resolve({
+        data: [
+          [
+            {
+              page_content: 'Do NOT administer if eGFR < 30 mL/min.',
+              metadata: {
+                source: '/uploads/metformin.pdf',
+                page: 1,
+                parent_title: 'Metformin Protocol',
+                section_type: 'contraindications',
+                drug_name: 'Metformin',
+                safety_warnings: ['Do NOT administer if eGFR < 30 mL/min'],
+              },
+            },
+            0.2,
+          ],
+        ],
+      });
+    });
+
+    const [output, artifact] = await executeFileSearchQuery({
+      query: 'metformin renal contraindications',
+      userId: 'user-1',
+      files: [{ file_id: 'file-a', filename: 'metformin.pdf' }],
+      fileCitations: false,
+      ragApiUrl: 'http://rag',
+      rerank: { url: 'http://rerank:80', model: 'BAAI/bge-reranker-v2-m3', minScore: 0.7 },
+      filters: { section_type: 'contraindications', drug_name: 'Metformin' },
+      httpClient: { post } as never,
+      generateShortLivedToken: () => 'token',
+      logAxiosError: jest.fn(),
+      selectFileCitationSources,
+      logger: { debug: jest.fn() },
+    });
+
+    expect(post).toHaveBeenCalledWith(
+      'http://rag/query',
+      {
+        file_id: 'file-a',
+        query: 'metformin renal contraindications',
+        k: 15,
+        filters: { section_type: 'contraindications', drug_name: 'Metformin' },
+      },
+      expect.any(Object),
+    );
+    expect(output).toContain('No results met the clinical reranker confidence threshold');
+    expect(artifact).toBeUndefined();
+  });
+});

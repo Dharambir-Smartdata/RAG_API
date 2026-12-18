@@ -2,7 +2,15 @@ import type { AxiosResponse } from 'axios';
 import type axios from 'axios';
 import type { logAxiosError } from '~/utils/axios';
 import type { isEnabled } from '~/utils/common';
+import type { ClinicalChunkMetadata, RagQueryFilters } from './clinical';
+import type { RagRerankConfig } from './rerank';
 import { getOutboundTimeoutMs, outboundRequestBudget } from '~/utils/timeouts';
+import { formatClinicalPassage, selectRerankedItems } from './clinical';
+import {
+  DEFAULT_RAG_RERANK_TOP_K,
+  NO_CONFIDENT_RAG_MATCH_MESSAGE,
+  rerankDocuments,
+} from './rerank';
 
 interface ContextFile {
   embedded?: boolean;
@@ -13,6 +21,7 @@ interface ContextFile {
 
 interface SearchHit {
   page_content?: string;
+  metadata?: ClinicalChunkMetadata;
 }
 
 type SearchResults = [SearchHit, number][];
@@ -22,6 +31,8 @@ interface RagContextOptions {
   req: { user: { id: string }; config?: { timeouts?: { ragMs?: number } } };
   userMessageContent?: string;
   ragApiUrl?: string;
+  rerank?: RagRerankConfig;
+  filters?: RagQueryFilters;
   fullContextSetting?: string;
   httpClient: Pick<typeof axios, 'get' | 'post'>;
   generateShortLivedToken: (userId: string) => string;
@@ -42,6 +53,8 @@ export function createRagContextHandlers({
   req,
   userMessageContent,
   ragApiUrl,
+  rerank,
+  filters,
   fullContextSetting,
   httpClient,
   generateShortLivedToken,
@@ -66,6 +79,8 @@ export function createRagContextHandlers({
     typeof userMessageContent === 'string' && userMessageContent.trim().length > 0;
 
   const timeout = getOutboundTimeoutMs(req.config, 'ragMs');
+  const queryK = rerank?.url?.trim() ? (rerank.topK ?? DEFAULT_RAG_RERANK_TOP_K) : 4;
+  const maxContextItems = rerank?.topN ?? 4;
 
   const query = async (file: ContextFile): Promise<ContextResponse> => {
     if (useFullContext) {
@@ -82,7 +97,8 @@ export function createRagContextHandlers({
       {
         file_id: file.file_id,
         query: userMessageContent,
-        k: 4,
+        k: queryK,
+        ...(filters && { filters }),
       },
       {
         headers: {
@@ -143,42 +159,72 @@ export function createRagContextHandlers({
 
       const resolvedQueries = await Promise.all(queryPromises);
 
-      const context =
-        resolvedQueries.length === 0
-          ? '\n\tThe semantic search did not return any results.'
-          : resolvedQueries
-              .map((queryResult, index) => {
-                const file = processedFiles[index];
-                const contextItems = queryResult.data;
+      const contextParts = await Promise.all(
+        resolvedQueries.map(async (queryResult, index) => {
+          const file = processedFiles[index];
+          const contextItems = queryResult.data;
 
-                const generateContext = (currentContext: string): string => `
+          const generateContext = (currentContext: string): string => `
           <file>
             <filename>${file.filename}</filename>
             <context>${currentContext}
             </context>
           </file>`;
 
-                if (useFullContext) {
-                  return generateContext(`\n${contextItems}`);
-                }
+          if (useFullContext) {
+            return generateContext(`\n${contextItems}`);
+          }
 
-                if (!Array.isArray(contextItems)) {
-                  throw new TypeError('Unexpected RAG query response');
-                }
+          if (!Array.isArray(contextItems)) {
+            throw new TypeError('Unexpected RAG query response');
+          }
 
-                return generateContext(
-                  contextItems
-                    .map((item) => {
-                      const pageContent = item[0].page_content;
-                      return `
-            <contextItem>
-              <![CDATA[${pageContent?.trim()}]]>
-            </contextItem>`;
-                    })
-                    .join(''),
+          const reranked =
+            rerank?.url?.trim() && typeof userMessageContent === 'string'
+              ? await rerankDocuments({
+                  query: userMessageContent,
+                  items: contextItems,
+                  getText: (item) => formatClinicalPassage(item[0].page_content ?? '', item[0].metadata),
+                  config: rerank,
+                  timeoutMs: timeout,
+                  httpClient,
+                  logAxiosError,
+                })
+              : null;
+
+          const { confident, items: selectedReranked } = selectRerankedItems({
+            reranked,
+            fallback: contextItems,
+            rerank,
+            maxItems: maxContextItems,
+            mapFallback: (item) => ({ item, score: 0 }),
+          });
+
+          if (!confident) {
+            return generateContext(`\n            <contextItem>\n              <![CDATA[${NO_CONFIDENT_RAG_MATCH_MESSAGE}]]>\n            </contextItem>`);
+          }
+
+          return generateContext(
+            selectedReranked
+              .map(({ item }) => {
+                const formatted = formatClinicalPassage(
+                  item[0].page_content ?? '',
+                  item[0].metadata,
                 );
+                return `
+            <contextItem>
+              <![CDATA[${formatted}]]>
+            </contextItem>`;
               })
-              .join('');
+              .join(''),
+          );
+        }),
+      );
+
+      const context =
+        resolvedQueries.length === 0
+          ? '\n\tThe semantic search did not return any results.'
+          : contextParts.join('');
 
       if (useFullContext) {
         const prompt = `${header}

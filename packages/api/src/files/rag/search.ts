@@ -3,7 +3,15 @@ import type { logger } from '@librechat/data-schemas';
 import type axios from 'axios';
 import type { FileCitationSelectionConfig, selectFileCitationSources } from '../citations';
 import type { logAxiosError } from '~/utils/axios';
+import type { ClinicalChunkMetadata, RagQueryFilters } from './clinical';
+import type { RagRerankConfig } from './rerank';
 import { getOutboundTimeoutMs, outboundRequestBudget } from '~/utils/timeouts';
+import { formatClinicalPassage, selectRerankedItems } from './clinical';
+import {
+  DEFAULT_RAG_RERANK_TOP_K,
+  NO_CONFIDENT_RAG_MATCH_MESSAGE,
+  rerankDocuments,
+} from './rerank';
 
 type SearchFile = { file_id: string; filename?: string; fromAgent?: boolean };
 type FileSearchResult = [
@@ -23,7 +31,7 @@ type FileSearchSource = {
 
 interface SearchHit {
   page_content: string;
-  metadata: { source: string; page?: number | string | null };
+  metadata: ClinicalChunkMetadata & { source: string; page?: number | string | null };
 }
 
 type SearchResults = [SearchHit, number][];
@@ -39,6 +47,8 @@ interface SearchOptions {
     timeouts?: { ragMs?: number };
   };
   ragApiUrl?: string;
+  rerank?: RagRerankConfig;
+  filters?: RagQueryFilters;
   httpClient: Pick<typeof axios, 'post'>;
   generateShortLivedToken: (userId: string) => string;
   logAxiosError: typeof logAxiosError;
@@ -81,6 +91,8 @@ export async function executeFileSearchQuery({
   fileCitations,
   appConfig,
   ragApiUrl,
+  rerank,
+  filters,
   httpClient,
   generateShortLivedToken,
   logAxiosError,
@@ -98,11 +110,19 @@ export async function executeFileSearchQuery({
     return ['There was an error authenticating the file search request.', undefined];
   }
 
+  const queryK = rerank?.url?.trim() ? (rerank.topK ?? DEFAULT_RAG_RERANK_TOP_K) : 5;
   const createQueryBody = (file: SearchFile) => {
-    const body: { file_id: string; query: string; k: number; entity_id?: string } = {
+    const body: {
+      file_id: string;
+      query: string;
+      k: number;
+      entity_id?: string;
+      filters?: RagQueryFilters;
+    } = {
       file_id: file.file_id,
       query,
-      k: 5,
+      k: queryK,
+      ...(filters && { filters }),
     };
     // Only agent knowledge-base files carry entity_id. User attachments must stay user-scoped.
     if (!entity_id || file.fromAgent !== true) {
@@ -146,12 +166,13 @@ export async function executeFileSearchQuery({
    * under the same namespace, or one file searched twice. The copies hold the same text, so
    * the closest stands for the passage and the cap counts distinct passages. */
   const seen = new Set<string>();
-  const formattedResults = validResults
+  const dedupedResults = validResults
     .flatMap((result) =>
       result.data.map(([docInfo, distance]) => ({
         filename: names.get(result.file_id) ?? docInfo.metadata.source.split('/').pop(),
-        content: docInfo.page_content,
+        content: formatClinicalPassage(docInfo.page_content, docInfo.metadata),
         distance,
+        relevance: 1.0 - distance,
         file_id: result.file_id,
         page:
           typeof docInfo.metadata.page === 'number' &&
@@ -169,8 +190,35 @@ export async function executeFileSearchQuery({
       }
       seen.add(key);
       return true;
-    })
-    .slice(0, 10);
+    });
+
+  const reranked = await rerankDocuments({
+    query,
+    items: dedupedResults,
+    getText: (item) => item.content,
+    config: rerank,
+    timeoutMs: timeout,
+    httpClient,
+    logAxiosError,
+  });
+
+  const maxResults = rerank?.topN ?? 10;
+  const { confident, items: selected } = selectRerankedItems({
+    reranked,
+    fallback: dedupedResults,
+    rerank,
+    maxItems: maxResults,
+    mapFallback: (item) => ({ item, score: item.relevance }),
+  });
+
+  if (!confident) {
+    return [NO_CONFIDENT_RAG_MATCH_MESSAGE, undefined];
+  }
+
+  const formattedResults = selected.map(({ item, score }) => ({
+    ...item,
+    relevance: score,
+  }));
 
   if (formattedResults.length === 0) {
     return [
@@ -184,9 +232,9 @@ export async function executeFileSearchQuery({
     fileId: result.file_id,
     content: result.content,
     fileName: result.filename,
-    relevance: 1.0 - result.distance,
+    relevance: result.relevance,
     pages: result.page ? [result.page] : [],
-    pageRelevance: result.page ? { [result.page]: 1.0 - result.distance } : {},
+    pageRelevance: result.page ? { [result.page]: result.relevance } : {},
   }));
 
   const citationConfig = appConfig?.endpoints?.[EModelEndpoint.agents];
@@ -196,7 +244,7 @@ export async function executeFileSearchQuery({
       const citationIndex = citationSources.indexOf(sources[index]);
       return `File: ${result.filename}${
         citationIndex >= 0 ? `\nAnchor: \\ue202turn0file${citationIndex} (${result.filename})` : ''
-      }\nRelevance: ${(1.0 - result.distance).toFixed(4)}\nContent: ${result.content}\n`;
+      }\nRelevance: ${result.relevance.toFixed(4)}\nContent: ${result.content}\n`;
     })
     .join('\n---\n');
 

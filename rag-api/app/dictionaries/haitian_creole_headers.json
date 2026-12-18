@@ -1,0 +1,39 @@
+{
+  "version": "1.0.0",
+  "language": "ht",
+  "validated_by": "manual-clinical-dictionary",
+  "sections": {
+    "indications": [
+      "endikasyon",
+      "endikasyon yo",
+      "itilizasyon endike",
+      "pou kisa yo itilize medikaman sa a"
+    ],
+    "contraindications": [
+      "kont-endikasyon",
+      "kontrendikasyon",
+      "kont endikasyon",
+      "lè pou pa pran medikaman sa a",
+      "ka kote li entèdi"
+    ],
+    "dosage": [
+      "dòz",
+      "dozaj",
+      "posoloji",
+      "kantite pou pran",
+      "dòz ak fason pou pran li"
+    ],
+    "adverse_reactions": [
+      "efè segondè",
+      "reyaksyon endezirab",
+      "efè endezirab",
+      "konplikasyon posib"
+    ],
+    "warnings": [
+      "avètisman",
+      "prekosyon",
+      "avètisman ak prekosyon",
+      "avètisman enpòtan"
+    ]
+  }
+}
