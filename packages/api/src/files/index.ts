@@ -26,6 +26,7 @@ export * from './upload/fallback';
 export * from './rag';
 export * from './rag/clinical';
 export * from './rag/context';
+export * from './rag/log';
 export * from './rag/rerank';
 export * from './rag/search';
 export * from './rag/errors';

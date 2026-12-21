@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .chunking import DOSAGE_UNIT_RE, ICD_CODE_RE
 from .embeddings import OllamaEmbeddingClient
+from .log import get_logger, preview_text, write_pipeline_file_log
 from .storage import HealthcareVectorStore
+
+logger = get_logger("retrieval")
 
 CLINICAL_TOKEN_RE = re.compile(r"[A-Za-z0-9\u0590-\u05ff\u0600-\u06ff\u0400-\u04ff][A-Za-z0-9.\-/\u0590-\u05ff\u0600-\u06ff\u0400-\u04ff]{1,}")
 
@@ -149,8 +153,14 @@ def hybrid_retrieve(
 ) -> List[Tuple[Dict[str, Any], float]]:
     """Executes metadata pre-filtering followed by mandatory dense + keyword retrieval, returning parent protocols."""
     if not file_ids or not query.strip():
+        logger.info(
+            "Retrieval skipped: file_ids=%s empty_query=%s",
+            list(file_ids),
+            not query.strip(),
+        )
         return []
 
+    total_started = time.perf_counter()
     where_sql, where_params = build_metadata_filter_clauses(
         collection_name=store.collection_name,
         file_ids=file_ids,
@@ -158,6 +168,18 @@ def hybrid_retrieve(
         filters=filters,
     )
     candidate_limit = max(k * 3, 25)
+    logger.info(
+        "Retrieval started: collection=%s file_ids=%s owner_ids=%s k=%d candidate_limit=%d "
+        "filters=%s query=%r",
+        store.collection_name,
+        list(file_ids),
+        list(owner_ids),
+        k,
+        candidate_limit,
+        filters or {},
+        preview_text(query),
+    )
+
     query_vector = embedder.embed_query(query)
     tokens = extract_keyword_tokens(query)
     safe_lexemes: List[str] = []
@@ -166,10 +188,16 @@ def hybrid_retrieve(
             if len(lex) >= 2:
                 safe_lexemes.append(lex)
     ts_or_query = " | ".join(dict.fromkeys(safe_lexemes))
+    logger.info(
+        "Keyword extraction: tokens=%s ts_or_query=%r",
+        tokens,
+        ts_or_query,
+    )
 
     with store.connection() as conn:
         with conn.cursor() as cur:
             # 1. Dense vector search on metadata-filtered rows
+            dense_started = time.perf_counter()
             cur.execute(
                 f"""
                 SELECT
@@ -187,10 +215,13 @@ def hybrid_retrieve(
                 [query_vector, *where_params, query_vector, candidate_limit],
             )
             dense_rows = cur.fetchall()
+            dense_ms = (time.perf_counter() - dense_started) * 1000.0
 
             # 2. Mandatory keyword search on same metadata-filtered rows ('simple' preserves exact drugs, ICDs, units)
             keyword_rows: List[Dict[str, Any]] = []
+            keyword_ms = 0.0
             if ts_or_query:
+                kw_started = time.perf_counter()
                 cur.execute(
                     f"""
                     SELECT
@@ -209,11 +240,26 @@ def hybrid_retrieve(
                     [ts_or_query, *where_params, ts_or_query, candidate_limit],
                 )
                 keyword_rows = cur.fetchall()
+                keyword_ms = (time.perf_counter() - kw_started) * 1000.0
 
-    fused = reciprocal_rank_fusion(dense_rows, keyword_rows, query=query)[:k]
+    logger.info(
+        "Vector DB search completed: dense_hits=%d (%.1fms) keyword_hits=%d (%.1fms)",
+        len(dense_rows),
+        dense_ms,
+        len(keyword_rows),
+        keyword_ms,
+    )
+
+    all_fused = reciprocal_rank_fusion(dense_rows, keyword_rows, query=query)
+    fused = all_fused[:k]
+    logger.info(
+        "RRF fusion completed: unique_parents=%d returned=%d",
+        len(all_fused),
+        len(fused),
+    )
 
     results: List[Tuple[Dict[str, Any], float]] = []
-    for row in fused:
+    for rank, row in enumerate(fused, start=1):
         parent_meta = row.get("parent_meta") or {}
         child_meta = row.get("child_meta") or {}
         # Convert hybrid score to a pseudo-distance in [0, 1] so LibreChat's `1.0 - distance` stays meaningful
@@ -237,6 +283,91 @@ def hybrid_retrieve(
             "matched_child_text": row["chunk_text"],
             "hybrid_score": round(row["hybrid_score"], 6),
         }
+        logger.info(
+            "Retrieved chunk #%d: file_id=%s parent_id=%s title=%r section=%r (%s) page=%s "
+            "hybrid_score=%.6f dense_distance=%s keyword_rank=%.4f distance=%.4f "
+            "child_preview=%r parent_preview=%r",
+            rank,
+            row["file_id"],
+            row["parent_id"],
+            row["parent_title"],
+            row["section_header"],
+            row["section_type"],
+            child_meta.get("page"),
+            row["hybrid_score"],
+            f"{row['dense_distance']:.4f}" if row.get("dense_distance") is not None else "null",
+            float(row.get("keyword_rank") or 0.0),
+            distance,
+            preview_text(row.get("chunk_text")),
+            preview_text(row.get("parent_content")),
+        )
         results.append(({"page_content": row["parent_content"], "metadata": metadata}, distance))
 
+    total_ms = (time.perf_counter() - total_started) * 1000.0
+    logger.info("Retrieval finished: returned=%d total_ms=%.1f", len(results), total_ms)
+    write_pipeline_file_log(
+        "VECTOR_DB_RETRIEVE",
+        {
+            "collection_name": store.collection_name,
+            "query": preview_text(query, max_chars=0),
+            "file_ids": list(file_ids),
+            "owner_ids": list(owner_ids),
+            "k": k,
+            "filters": filters or {},
+            "query_embedding_dim": len(query_vector),
+            "keyword_tokens": tokens,
+            "ts_or_query": ts_or_query,
+            "dense_search": {
+                "hits_count": len(dense_rows),
+                "elapsed_ms": round(dense_ms, 2),
+                "candidates": [
+                    {
+                        "dense_rank": idx,
+                        "chunk_id": r.get("chunk_id"),
+                        "parent_id": r.get("parent_id"),
+                        "section_header": r.get("section_header"),
+                        "dense_distance": round(float(r["dense_distance"]), 6)
+                        if r.get("dense_distance") is not None
+                        else None,
+                        "preview": preview_text(r.get("chunk_text")),
+                    }
+                    for idx, r in enumerate(dense_rows, start=1)
+                ],
+            },
+            "keyword_search": {
+                "hits_count": len(keyword_rows),
+                "elapsed_ms": round(keyword_ms, 2),
+                "candidates": [
+                    {
+                        "keyword_rank_pos": idx,
+                        "chunk_id": r.get("chunk_id"),
+                        "parent_id": r.get("parent_id"),
+                        "section_header": r.get("section_header"),
+                        "keyword_rank": round(float(r.get("keyword_rank") or 0.0), 6),
+                        "preview": preview_text(r.get("chunk_text")),
+                    }
+                    for idx, r in enumerate(keyword_rows, start=1)
+                ],
+            },
+            "rrf_unique_parents": len(all_fused),
+            "final_retrieved_chunks_count": len(results),
+            "total_ms": round(total_ms, 2),
+            "retrieved_chunks": [
+                {
+                    "rank": idx,
+                    "file_id": doc["metadata"]["file_id"],
+                    "parent_id": doc["metadata"]["parent_id"],
+                    "parent_title": doc["metadata"]["parent_title"],
+                    "section_header": doc["metadata"]["section_header"],
+                    "section_type": doc["metadata"]["section_type"],
+                    "page": doc["metadata"]["page"],
+                    "hybrid_score": doc["metadata"]["hybrid_score"],
+                    "distance": round(float(dist), 6),
+                    "matched_child_text": preview_text(doc["metadata"].get("matched_child_text")),
+                    "parent_content_preview": preview_text(doc.get("page_content")),
+                }
+                for idx, (doc, dist) in enumerate(results, start=1)
+            ],
+        },
+    )
     return results

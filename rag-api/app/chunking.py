@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -13,7 +14,10 @@ from .dictionaries.headers import (
     detect_section_header,
     strip_bidi_controls,
 )
+from .log import get_logger, preview_text, write_pipeline_file_log
 from .segmentation import segment_clinical_sentences
+
+logger = get_logger("chunking")
 
 ICD_CODE_RE = re.compile(r"\b[A-TV-Z][0-9]{2}(?:\.[0-9A-TV-Z]{1,4})?\b")
 DOSAGE_UNIT_RE = re.compile(
@@ -307,11 +311,25 @@ def build_healthcare_parent_child_chunks(
 ) -> Tuple[List[ParentProtocol], List[ChildChunk]]:
     """Builds parent treatment protocols and contextualized child chunks for embedding."""
     if not text or not text.strip():
+        logger.warning("Chunking skipped (empty text): filename=%s", filename)
         return [], []
 
+    started = time.perf_counter()
     resolved_lang = detect_language(text, language)
     parent_title, resolved_drug = infer_title_and_drug(text, filename, drug_name)
     raw_sections = split_into_structural_sections(text, parent_title)
+    logger.info(
+        "Chunking started: filename=%s text_chars=%d language=%s drug=%s access_group=%s "
+        "raw_sections=%d child_max_chars=%d parent_max_chars=%d",
+        filename,
+        len(text),
+        resolved_lang,
+        resolved_drug,
+        access_group,
+        len(raw_sections),
+        child_max_chars,
+        parent_max_chars,
+    )
 
     # Bound oversized sections so every ParentProtocol stays within parent_max_chars
     # while keeping 100% of document content intact along sentence boundaries.
@@ -419,26 +437,95 @@ def build_healthcare_parent_child_chunks(
                     prefix_parts.append(f"ICD Codes: {', '.join(c_icd)}")
 
                 embed_text = f"{' | '.join(prefix_parts)}\n{chunk_text}"
-                children.append(
-                    ChildChunk(
-                        chunk_id=str(uuid.uuid4()),
-                        parent_id=parent_id,
-                        parent_title=group_title,
-                        section_type=sec.section_type,
-                        section_header=sec.section_header,
-                        hierarchy_path=sec.hierarchy_path,
-                        language=resolved_lang,
-                        drug_name=resolved_drug,
-                        access_group=access_group,
-                        chunk_text=chunk_text,
-                        embed_text=embed_text,
-                        diagnosis_codes=c_icd,
-                        dosage_units=c_units,
-                        safety_warnings=c_warn or p_warn,
-                        dosage_conditions=c_cond,
-                        has_negation=c_neg,
-                        page=sec.page,
-                    )
+                chunk = ChildChunk(
+                    chunk_id=str(uuid.uuid4()),
+                    parent_id=parent_id,
+                    parent_title=group_title,
+                    section_type=sec.section_type,
+                    section_header=sec.section_header,
+                    hierarchy_path=sec.hierarchy_path,
+                    language=resolved_lang,
+                    drug_name=resolved_drug,
+                    access_group=access_group,
+                    chunk_text=chunk_text,
+                    embed_text=embed_text,
+                    diagnosis_codes=c_icd,
+                    dosage_units=c_units,
+                    safety_warnings=c_warn or p_warn,
+                    dosage_conditions=c_cond,
+                    has_negation=c_neg,
+                    page=sec.page,
+                )
+                children.append(chunk)
+                logger.info(
+                    "Chunk built: index=%d chunk_id=%s parent_id=%s section_type=%s section=%r "
+                    "chunk_chars=%d embed_chars=%d icd=%s dosage_units=%s has_negation=%s preview=%r",
+                    len(children),
+                    chunk.chunk_id,
+                    parent_id,
+                    sec.section_type,
+                    sec.section_header,
+                    len(chunk_text),
+                    len(embed_text),
+                    c_icd,
+                    c_units,
+                    c_neg,
+                    preview_text(chunk_text),
                 )
 
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    logger.info(
+        "Chunking finished: filename=%s bounded_sections=%d parent_chunks_created=%d child_chunks_created=%d elapsed_ms=%.1f",
+        filename,
+        len(sections),
+        len(parents),
+        len(children),
+        elapsed_ms,
+    )
+    write_pipeline_file_log(
+        "CHUNKING",
+        {
+            "filename": filename,
+            "language": resolved_lang,
+            "drug_name": resolved_drug,
+            "access_group": access_group,
+            "chunking_happened": True,
+            "parent_chunks_created": len(parents),
+            "child_chunks_created": len(children),
+            "child_max_chars": child_max_chars,
+            "parent_max_chars": parent_max_chars,
+            "elapsed_ms": round(elapsed_ms, 2),
+            "parents": [
+                {
+                    "parent_index": idx,
+                    "parent_id": p.parent_id,
+                    "parent_title": p.parent_title,
+                    "section_types": p.section_types,
+                    "diagnosis_codes": p.diagnosis_codes,
+                    "safety_warnings_count": len(p.safety_warnings),
+                    "has_negation": p.has_negation,
+                    "content_chars": len(p.content),
+                    "preview": preview_text(p.content),
+                }
+                for idx, p in enumerate(parents, start=1)
+            ],
+            "child_chunks": [
+                {
+                    "chunk_index": idx,
+                    "chunk_id": c.chunk_id,
+                    "parent_id": c.parent_id,
+                    "section_type": c.section_type,
+                    "section_header": c.section_header,
+                    "page": c.page,
+                    "chunk_chars": len(c.chunk_text),
+                    "embed_chars": len(c.embed_text),
+                    "icd_codes": c.diagnosis_codes,
+                    "dosage_units": c.dosage_units,
+                    "has_negation": c.has_negation,
+                    "preview": preview_text(c.chunk_text),
+                }
+                for idx, c in enumerate(children, start=1)
+            ],
+        },
+    )
     return parents, children

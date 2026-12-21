@@ -7,6 +7,7 @@ import type { ClinicalChunkMetadata, RagQueryFilters } from './clinical';
 import type { RagRerankConfig } from './rerank';
 import { getOutboundTimeoutMs, outboundRequestBudget } from '~/utils/timeouts';
 import { formatClinicalPassage, selectRerankedItems } from './clinical';
+import { logRagInfo, previewRagText } from './log';
 import {
   DEFAULT_RAG_RERANK_TOP_K,
   NO_CONFIDENT_RAG_MATCH_MESSAGE,
@@ -53,7 +54,7 @@ interface SearchOptions {
   generateShortLivedToken: (userId: string) => string;
   logAxiosError: typeof logAxiosError;
   selectFileCitationSources: typeof selectFileCitationSources;
-  logger: Pick<typeof logger, 'debug'>;
+  logger: Pick<typeof logger, 'debug'> & Partial<Pick<typeof logger, 'info'>>;
 }
 
 /** Mirrors the client's attachment matching, which links a source to a file by this key. */
@@ -110,7 +111,23 @@ export async function executeFileSearchQuery({
     return ['There was an error authenticating the file search request.', undefined];
   }
 
+  const startedAt = Date.now();
   const queryK = rerank?.url?.trim() ? (rerank.topK ?? DEFAULT_RAG_RERANK_TOP_K) : 5;
+  logRagInfo(logger, '[RAG Pipeline] File search query started', {
+    userId,
+    ...(entity_id && { entityId: entity_id }),
+    query: previewRagText(query),
+    fileCount: files.length,
+    files: files.map((file) => ({
+      fileId: file.file_id,
+      filename: file.filename,
+      fromAgent: Boolean(file.fromAgent),
+    })),
+    queryK,
+    ...(filters && { filters }),
+    rerankEnabled: Boolean(rerank?.url?.trim()),
+  });
+
   const createQueryBody = (file: SearchFile) => {
     const body: {
       file_id: string;
@@ -157,10 +174,15 @@ export async function executeFileSearchQuery({
   const validResults = results.filter((result) => result !== null);
 
   if (validResults.length === 0) {
+    logRagInfo(logger, '[RAG Pipeline] File search returned no valid RAG responses', {
+      query: previewRagText(query),
+      elapsedMs: Date.now() - startedAt,
+    });
     return ['No results found or errors occurred while searching the files.', undefined];
   }
 
   const names = resolveNames(files);
+  const rawHitCount = validResults.reduce((sum, result) => sum + result.data.length, 0);
   /* RAG returns a passage once for every stored copy of its file the query may read: the
    * requesting user's own copy beside the agent's, a second copy an earlier version embedded
    * under the same namespace, or one file searched twice. The copies hold the same text, so
@@ -192,6 +214,28 @@ export async function executeFileSearchQuery({
       return true;
     });
 
+  logRagInfo(
+    logger,
+    '[RAG Pipeline] Retrieved chunks from RAG API',
+    {
+      query: previewRagText(query, 0),
+      validFilesCount: validResults.length,
+      rawHitCount,
+      dedupedCount: dedupedResults.length,
+      chunks: dedupedResults.map((result, index) => ({
+        preRerankIndex: index,
+        rank: index + 1,
+        fileId: result.file_id,
+        filename: result.filename,
+        page: result.page,
+        distance: Number(result.distance.toFixed(4)),
+        relevance: Number(result.relevance.toFixed(4)),
+        preview: previewRagText(result.content, 200),
+      })),
+    },
+    'RETRIEVED_CHUNKS_FOR_FILE_SEARCH',
+  );
+
   const reranked = await rerankDocuments({
     query,
     items: dedupedResults,
@@ -200,6 +244,7 @@ export async function executeFileSearchQuery({
     timeoutMs: timeout,
     httpClient,
     logAxiosError,
+    logger,
   });
 
   const maxResults = rerank?.topN ?? 10;
@@ -212,6 +257,11 @@ export async function executeFileSearchQuery({
   });
 
   if (!confident) {
+    logRagInfo(logger, '[RAG Pipeline] File search rejected by reranker confidence threshold', {
+      query: previewRagText(query),
+      minScore: rerank?.minScore,
+      elapsedMs: Date.now() - startedAt,
+    });
     return [NO_CONFIDENT_RAG_MATCH_MESSAGE, undefined];
   }
 
@@ -221,6 +271,10 @@ export async function executeFileSearchQuery({
   }));
 
   if (formattedResults.length === 0) {
+    logRagInfo(logger, '[RAG Pipeline] File search returned 0 selected chunks', {
+      query: previewRagText(query),
+      elapsedMs: Date.now() - startedAt,
+    });
     return [
       'No content found in the files. The files may not have been processed correctly or you may need to refine your query.',
       undefined,
@@ -247,6 +301,27 @@ export async function executeFileSearchQuery({
       }\nRelevance: ${result.relevance.toFixed(4)}\nContent: ${result.content}\n`;
     })
     .join('\n---\n');
+
+  logRagInfo(
+    logger,
+    '[RAG Pipeline] File search completed',
+    {
+      query: previewRagText(query, 0),
+      selectedCount: formattedResults.length,
+      citationCount: citationSources.length,
+      outputChars: formattedString.length,
+      elapsedMs: Date.now() - startedAt,
+      selectedChunks: formattedResults.map((result, index) => ({
+        rank: index + 1,
+        fileId: result.file_id,
+        filename: result.filename,
+        page: result.page,
+        score: Number(result.relevance.toFixed(4)),
+        preview: previewRagText(result.content, 200),
+      })),
+    },
+    'FINAL_CHUNKS_TO_LLM',
+  );
 
   return [formattedString, { [Tools.file_search]: { sources, fileCitations } }];
 }

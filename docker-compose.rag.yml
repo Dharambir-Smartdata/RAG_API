@@ -7,6 +7,9 @@ services:
       target: api-build
     env_file:
       - .env
+    environment:
+      - LIBRECHAT_LOG_DIR=/app/logs
+      - RAG_LOG_DIR=/app/logs
     depends_on:
       - mongodb
       - rag_api
@@ -52,6 +55,9 @@ services:
       - EMBEDDINGS_PROVIDER=${EMBEDDINGS_PROVIDER:-ollama}
       - EMBEDDINGS_MODEL=${EMBEDDINGS_MODEL:-qwen3-embedding:0.6b}
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
+      - RAG_LOG_DIR=/app/logs
+    volumes:
+      - ./logs:/app/logs
 
 volumes:
   ollama-data:

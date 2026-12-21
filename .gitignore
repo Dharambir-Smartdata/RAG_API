@@ -204,5 +204,4 @@ scripts/activity-labels/results/
 tei-data/
 **/__pycache__/
 healthcare-docs/.ingested.json
-healthcare-docs/*.pdf
 icd_10_cm_*.pdf

@@ -1,6 +1,9 @@
+import { logger as defaultLogger } from '@librechat/data-schemas';
 import type axios from 'axios';
 import type { logAxiosError } from '~/utils/axios';
+import type { RagLoggerLike } from './log';
 import { outboundRequestBudget } from '~/utils/timeouts';
+import { logRagInfo, previewRagText } from './log';
 
 export const DEFAULT_RAG_RERANK_MODEL = 'BAAI/bge-reranker-v2-m3';
 export const DEFAULT_RAG_RERANK_TOP_K = 15;
@@ -118,6 +121,7 @@ export async function rerankDocuments<T>({
   timeoutMs,
   httpClient,
   logAxiosError,
+  logger = defaultLogger,
 }: {
   query: string;
   items: readonly T[];
@@ -126,13 +130,30 @@ export async function rerankDocuments<T>({
   timeoutMs: number;
   httpClient: Pick<typeof axios, 'post'>;
   logAxiosError: typeof logAxiosError;
+  logger?: RagLoggerLike;
 }): Promise<RerankedItem<T>[] | null> {
   const hasMinScore = config?.minScore !== undefined;
   const minItems = hasMinScore ? 1 : 2;
   if (!config?.url?.trim() || items.length < minItems) {
+    if (config?.url?.trim()) {
+      logRagInfo(logger, '[RAG Pipeline] Rerank skipped (insufficient candidates)', {
+        model: config.model,
+        candidateCount: items.length,
+        minItems,
+      });
+    }
     return null;
   }
+  const startedAt = Date.now();
+  const endpoint = buildRerankEndpoint(config.url);
   const texts = items.map(getText);
+  logRagInfo(logger, '[RAG Pipeline] Rerank started', {
+    endpoint,
+    model: config.model,
+    candidateCount: items.length,
+    minScore: config.minScore,
+    query: previewRagText(query),
+  });
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -142,7 +163,7 @@ export async function rerankDocuments<T>({
   }
   try {
     const response = await httpClient.post<unknown>(
-      buildRerankEndpoint(config.url),
+      endpoint,
       { query, texts, truncate: true },
       {
         headers,
@@ -151,12 +172,45 @@ export async function rerankDocuments<T>({
     );
     const ranked = parseRerankResponse(response.data, items.length);
     if (!ranked || ranked.length === 0) {
+      logRagInfo(logger, '[RAG Pipeline] Rerank returned empty or invalid scores', {
+        model: config.model,
+        candidateCount: items.length,
+        elapsedMs: Date.now() - startedAt,
+      });
       return null;
     }
     const filtered =
       config.minScore !== undefined
         ? ranked.filter(({ score }) => score >= config.minScore!)
         : ranked;
+    const rerankedIndexOrder = ranked.map(({ index }) => index);
+    const acceptedIndexes = filtered.map(({ index }) => index);
+    const droppedIndexes = ranked
+      .filter(({ score }) => config.minScore !== undefined && score < config.minScore)
+      .map(({ index }) => index);
+    logRagInfo(
+      logger,
+      '[RAG Pipeline] Rerank completed',
+      {
+        model: config.model,
+        candidateCount: items.length,
+        returnedCount: ranked.length,
+        passedMinScoreCount: filtered.length,
+        minScore: config.minScore,
+        rerankedIndexOrder,
+        acceptedIndexes,
+        droppedIndexes,
+        elapsedMs: Date.now() - startedAt,
+        scores: ranked.map(({ index, score }, rankIdx) => ({
+          rerankRank: rankIdx + 1,
+          originalIndex: index,
+          score: Number(score.toFixed(4)),
+          passed: config.minScore === undefined || score >= config.minScore,
+          preview: previewRagText(texts[index], 180),
+        })),
+      },
+      'RERANKING',
+    );
     return filtered.map(({ index, score }) => ({ item: items[index], score }));
   } catch (error) {
     logAxiosError({

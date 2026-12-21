@@ -1,4 +1,6 @@
+import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -28,6 +30,7 @@ for mod_name in ("httpx", "psycopg", "psycopg.rows", "pgvector", "pgvector.psyco
             stub.Client = object
         sys.modules[mod_name] = stub
 
+from app.log import preview_text  # noqa: E402
 from app.retrieval import (  # noqa: E402
     build_metadata_filter_clauses,
     compute_exact_clinical_boost,
@@ -197,6 +200,36 @@ class HealthcareRetrievalTests(unittest.TestCase):
         hits = reciprocal_rank_fusion(dense_rows, keyword_rows, query="Metformin 500 mg E11.9")
         # Unique parent protocols returned, with p-1 ranked first
         self.assertEqual([h["parent_id"] for h in hits], ["p-1", "p-2"])
+
+    def test_rag_logging_emits_chunking_events_and_previews(self):
+        self.assertEqual(preview_text("  a   b  c ", max_chars=20), "a b c")
+        self.assertEqual(preview_text("x" * 15, max_chars=5), "xxxxx...(+10 chars)")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            prev_dir = os.environ.get("RAG_LOG_DIR")
+            os.environ["RAG_LOG_DIR"] = tmp_dir
+            try:
+                with self.assertLogs("rag_api.chunking", level="INFO") as captured:
+                    build_healthcare_parent_child_chunks(
+                        "Indications\nUsed for diabetes (ICD-10 E11.9).",
+                        filename="diabetes.txt",
+                    )
+                joined = "\n".join(captured.output)
+                self.assertIn("Chunking started", joined)
+                self.assertIn("Chunk built", joined)
+                self.assertIn("Chunking finished", joined)
+
+                log_files = list(Path(tmp_dir).glob("rag-pipeline-*.log"))
+                self.assertEqual(len(log_files), 1)
+                file_text = log_files[0].read_text(encoding="utf-8")
+                self.assertIn("[RAG-API] [CHUNKING]", file_text)
+                self.assertIn('"parent_chunks_created": 1', file_text)
+                self.assertIn('"child_chunks_created": 1', file_text)
+            finally:
+                if prev_dir is None:
+                    os.environ.pop("RAG_LOG_DIR", None)
+                else:
+                    os.environ["RAG_LOG_DIR"] = prev_dir
 
 
 if __name__ == "__main__":

@@ -9,6 +9,10 @@ from __future__ import annotations
 import re
 from typing import List
 
+from .log import get_logger
+
+logger = get_logger("segmentation")
+
 PROTECTED_ABBREVIATIONS = (
     "mg",
     "mcg",
@@ -90,4 +94,11 @@ def segment_clinical_sentences(text: str, language: str = "en") -> List[str]:
                 if restored:
                     sentences.append(restored)
 
+    logger.debug(
+        "Sentence segmentation: language=%s paragraphs=%d sentences=%d chars=%d",
+        language,
+        len(paragraphs),
+        len(sentences),
+        len(text),
+    )
     return sentences

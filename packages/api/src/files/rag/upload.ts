@@ -8,6 +8,7 @@ import type { FileStorageUploadObserver } from '../operations';
 import { dispatchFileStorageOperation } from '../dispatch';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { RagEmbeddingError } from './errors';
+import { logRagInfo } from './log';
 
 type VectorUpload = {
   req: { user: { id: string } };
@@ -75,6 +76,16 @@ export function createVectorFileUploader({
       if (storageMetadata) body.append('storage_metadata', JSON.stringify(storageMetadata));
 
       return await dispatchFileStorageOperation(onUploadStart, async () => {
+        const startedAt = Date.now();
+        logRagInfo(logger, '[RAG Pipeline] Vector upload & embedding started', {
+          fileId: file_id,
+          filename: file.originalname,
+          mimetype: file.mimetype,
+          bytes: file.size,
+          userId: req.user.id,
+          ...(entity_id && { entityId: entity_id }),
+          ...(storageMetadata && { storageMetadata }),
+        });
         try {
           const response = await httpClient.post<unknown>(`${baseUrl}/embed`, body, {
             ...(signal ? { signal } : {}),
@@ -92,6 +103,21 @@ export function createVectorFileUploader({
             throw new RagEmbeddingError('RAG_EMBEDDING_OUTCOME_UNKNOWN');
           }
           confirmEmbedding(response.data, file_id);
+          const payload = isRecord(response.data) ? response.data : {};
+          logRagInfo(
+            logger,
+            '[RAG Pipeline] Vector upload & embedding stored',
+            {
+              fileId: file_id,
+              filename: file.originalname,
+              userId: req.user.id,
+              ...(entity_id && { entityId: entity_id }),
+              ...(typeof payload.parents === 'number' && { parents: payload.parents }),
+              ...(typeof payload.chunks === 'number' && { chunks: payload.chunks }),
+              elapsedMs: Date.now() - startedAt,
+            },
+            'EMBEDDING_UPLOAD_COMPLETE',
+          );
           return {
             bytes: file.size,
             filename: file.originalname,

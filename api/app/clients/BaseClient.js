@@ -46,6 +46,8 @@ const {
   isTemporaryTurn,
   loadHistoryRows,
   stampMessageTrigger,
+  logRagUserQuery,
+  logRagLlmResponse,
 } = require('@librechat/api');
 const {
   Constants,
@@ -973,6 +975,22 @@ class BaseClient {
 
     const balanceConfig = getBalanceConfig(appConfig);
     const transactionsConfig = getTransactionsConfig(appConfig);
+    const completionStartedAt = Date.now();
+    const resolvedModel =
+      this.options.agent?.model_parameters?.model ??
+      this.options.agent?.model ??
+      this.modelOptions?.model ??
+      this.model;
+    logRagUserQuery?.({
+      conversationId,
+      messageId: userMessage.messageId,
+      userId: this.user,
+      endpoint: this.options.endpoint,
+      model: resolvedModel,
+      query: message,
+      attachments: this.options.attachments,
+      promptTokens,
+    });
     let completionResult;
     try {
       if (
@@ -1169,6 +1187,18 @@ class BaseClient {
         completionTokens,
       });
     }
+    logRagLlmResponse?.({
+      conversationId,
+      messageId: responseMessage.messageId,
+      parentMessageId: userMessage.messageId,
+      endpoint: this.options.endpoint,
+      model: resolvedModel,
+      text: responseMessage.text,
+      content: responseMessage.content,
+      promptTokens,
+      completionTokens: responseMessage.tokenCount,
+      elapsedMs: Date.now() - completionStartedAt,
+    });
     await balanceReservations.release();
 
     if (userMessagePromise) {
